@@ -26,9 +26,6 @@ Mamba 的推理吞吐约为同尺寸 Transformer 的 5 倍，计算量随序列�
 | Mamba-3 | Lahoti et al., 2026, [arXiv:2603.15569](https://arxiv.org/abs/2603.15569) | 推理优先设计：梯形离散化、复数状态、MIMO |
 
 下文依次回顾 Transformer 与 RNN 的取舍、介绍 SSM 基础，再讨论 Mamba 的三代演进，最后回到标题提出的问题。各章内容如下。
-
-### 章节导读
-
 - 第二章（Transformer 与 RNN）：由注意力公式 $QK^\top$ 出发，比较 Transformer 并行但平方复杂、RNN 线性但串行的取舍，并给出各层类型的复杂度对照表。
 - 第三章（SSM）：从连续时间动力系统 $\dot{x}=Ax+Bu$ 讲起，依次介绍离散化、卷积与递推两种计算形式，以及 S4 如何通过 HiPPO 初始化与结构化参数化使 SSM 实用化。
 - 第四章（Mamba-1）：先给出整体块结构，再讨论选择机制、硬件感知扫描与 S6 伪代码，最后列出实测结果与官方模型代码。
@@ -68,7 +65,47 @@ $$h_t = f\left(W_h h_{t-1} + W_x x_t + b\right), \quad y_t = g(W_y h_t)$$
 ![3.png](/assets/images/mamba/3.png)
 图 4：循环神经网络沿时间步展开。输入 A、B、C 依次进入同一循环单元，隐状态逐步传递；解码端由 \<EOS\> 启动，再逐步生成 W、X、Y、Z。每一步都依赖上一步的隐状态，训练时无法沿时间维并行。来源：Sutskever et al., 2014, arXiv:1409.3215，图 1。
 
+![4.png](/assets/images/mamba/4.png)
+图 5：LSTM 记忆单元的结构。方框内 $g$ 与 $h$ 为输入、输出门，自环的权重固定为 $1.0$，构成常数误差轮转（constant error carousel），使误差信号能在长时间步上近乎不衰减地传播；门控单元 $in_j$、$out_j$ 决定何时写入与读出记忆。这张图解释了 RNN 如何通过结构化设计缓解梯度消失，但递推本身仍保持串行。来源：Hochreiter & Schmidhuber, 1997, Neural Computation 9(8), 图 1。
+
 每个时间步只处理当前 token 与上一时刻的隐状态，计算量为 $O(L)$，内存占用为 $O(1)$。代价是计算严格串行，训练时无法沿时间维并行展开；固定维度的隐状态还构成信息瓶颈，长程信息随递推逐渐稀释，并伴随梯度消失或爆炸问题。
+
+
+下面的代码用 PyTorch 实现一个最小循环单元，对应本节开头的递推式 $h_t = f(W_h h_{t-1} + W_x x_t + b)$。前向循环必须逐时间步进行，无法像注意力那样一次并行展开，这正是 RNN 训练缓慢的根源。
+
+```python
+import torch
+import torch.nn as nn
+
+class SimpleRNNCell(nn.Module):
+    """单步循环单元: h_t = tanh(W_h h_{t-1} + W_x x_t + b)"""
+
+    def __init__(self, input_size, hidden_size):
+        super().__init__()
+        self.W_xh = nn.Linear(input_size, hidden_size)
+        self.W_hh = nn.Linear(hidden_size, hidden_size, bias=False)
+
+    def forward(self, x_t, h_prev):
+        return torch.tanh(self.W_xh(x_t) + self.W_hh(h_prev))
+
+class SimpleRNN(nn.Module):
+    """沿时间步串行递推的 RNN"""
+
+    def __init__(self, input_size, hidden_size):
+        super().__init__()
+        self.cell = SimpleRNNCell(input_size, hidden_size)
+
+    def forward(self, x):
+        # x: (L, B, input_size)
+        h = x.new_zeros(x.size(1), self.cell.W_hh.out_features)
+        outputs = []
+        for t in range(x.size(0)):        # 逐时间步，无法并行
+            h = self.cell(x[t], h)
+            outputs.append(h)
+        return torch.stack(outputs)       # (L, B, hidden_size)
+```
+
+`for t in range(L)` 这一循环无法用矩阵运算替代：第 $t$ 步必须等待第 $t-1$ 步的隐状态。相比之下，第 3 章的 SSM 可借助卷积或并行扫描在训练时同时处理全部时间步。
 
 下表列出几种层类型的复杂度（$n$ 为序列长度，$d$ 为表示维度）：
 
@@ -98,8 +135,11 @@ y(t) &= \mathbf{C}\, h(t) + \mathbf{D}\, x(t).
 \end{aligned}
 $$
 
-![4.png](/assets/images/mamba/4.png)
-图 5：HiPPO 框架。给定输入函数 $f$，在任意时刻 $t$ 都存在一个对历史的最优多项式投影 $g^{(t)}$，其系数沿连续时间的 ODE 演化；离散化后得到递推 $c_{k+1}=A_k c_k+B_k f_k$。这一递推正是状态空间模型的离散形式，说明 SSM 的长程记忆能力有明确的数学依据。来源：Gu et al., 2020, arXiv:2008.07669，图 1。
+![5.png](/assets/images/mamba/5.png)
+图 6：HiPPO 框架。给定输入函数 $f$，在任意时刻 $t$ 都存在一个对历史的最优多项式投影 $g^{(t)}$，其系数沿连续时间的 ODE 演化；离散化后得到递推 $c_{k+1}=A_k c_k+B_k f_k$。这一递推正是状态空间模型的离散形式，说明 SSM 的长程记忆能力有明确的数学依据。来源：Gu et al., 2020, arXiv:2008.07669，图 1。
+
+![6.png](/assets/images/mamba/6.png)
+图 7：HiPPO 状态空间模型的递推结构。隐状态 $h_{t-1}$ 经转移算子 $\tau$ 更新为 $h_t$，由观测函数 $f_t$ 读出；与此同时，历史系数 $c_{t-1}$ 经 $A_t$、$B_t$ 与 HiPPO 算子更新为 $c_t$。这一结构展示了 SSM 如何把长历史压缩进固定维度的状态，是理解后续离散化与卷积形式的基础。来源：Gu et al., 2020, arXiv:2008.07669，图 2。
 
 其中 $\mathbf{A} \in \mathbb{R}^{N \times N}$ 是状态转移矩阵，$\mathbf{B} \in \mathbb{R}^{N \times 1}$ 与 $\mathbf{C} \in \mathbb{R}^{1 \times N}$ 分别是输入、输出投影矩阵，$\mathbf{D}$ 是直连项，通常可以省略。直观地说，$\mathbf{B}$ 决定输入如何写入状态，$\mathbf{A}$ 决定状态如何演化，$\mathbf{C}$ 决定状态如何读出为输出。
 
@@ -113,8 +153,8 @@ $$\bar{\mathbf{A}} = e^{\Delta \mathbf{A}}, \qquad \bar{\mathbf{B}} = (\Delta \m
 
 $$h_t = \bar{\mathbf{A}}\, h_{t-1} + \bar{\mathbf{B}}\, x_t, \qquad y_t = \mathbf{C}\, h_t.$$
 
-![5.gif](/assets/images/mamba/5.gif)
-图 6：SSM 的离散化过程。连续信号 $x(t)$ 经步长 $\Delta$ 采样为离散序列 $x_t$，并以零阶保持将相邻采样点之间的信号视为常值。此处的 $\Delta$ 仍是固定的时间分辨率，Mamba 的改动是令其随输入变化（见图 13）。离散化后的 $\bar{\mathbf{A}}$ 具有记忆衰减的含义，其取值越接近 1，历史信息保留越久。来源：Grootendorst, 2024，《A Visual Guide to Mamba and State Space Models》（动态示意图）。
+![7.gif](/assets/images/mamba/7.gif)
+图 8：SSM 的离散化过程。连续信号 $x(t)$ 经步长 $\Delta$ 采样为离散序列 $x_t$，并以零阶保持将相邻采样点之间的信号视为常值。此处的 $\Delta$ 仍是固定的时间分辨率，Mamba 的改动是令其随输入变化（见图 15）。离散化后的 $\bar{\mathbf{A}}$ 具有记忆衰减的含义，其取值越接近 1，历史信息保留越久。来源：Grootendorst, 2024，《A Visual Guide to Mamba and State Space Models》（动态示意图）。
 
 这一递推表明 SSM 与 RNN 同属一类计算模式：维护一个隐状态并逐时间步更新。区别在于，SSM 的状态转移由 $\bar{\mathbf{A}}$ 给出，具有明确的数学结构。
 
@@ -126,8 +166,8 @@ $$\bar{\mathbf{K}} = \left(\mathbf{C}\bar{\mathbf{B}},\ \mathbf{C}\bar{\mathbf{A
 
 则整段输出可直接写为 $y = x \circledast \bar{\mathbf{K}}$。
 
-![6.gif](/assets/images/mamba/6.gif)
-图 7：SSM 的卷积视角。由于 $\bar{\mathbf{A}},\bar{\mathbf{B}},\bar{\mathbf{C}}$ 对所有时刻相同，第 $t$ 步输出可写成过去 $t$ 个输入与卷积核 $\bar{\mathbf{K}}$ 的加权和，整段序列因而可用 FFT 一次性并行计算。这是 S4 训练效率的来源，同时也意味着模型无法按内容选择记忆。来源：Grootendorst, 2024（动态示意图）。
+![8.gif](/assets/images/mamba/8.gif)
+图 9：SSM 的卷积视角。由于 $\bar{\mathbf{A}},\bar{\mathbf{B}},\bar{\mathbf{C}}$ 对所有时刻相同，第 $t$ 步输出可写成过去 $t$ 个输入与卷积核 $\bar{\mathbf{K}}$ 的加权和，整段序列因而可用 FFT 一次性并行计算。这是 S4 训练效率的来源，同时也意味着模型无法按内容选择记忆。来源：Grootendorst, 2024（动态示意图）。
 
 由此得到 SSM 的三种等价形式：
 
@@ -147,11 +187,11 @@ $$\bar{\mathbf{K}} = \left(\mathbf{C}\bar{\mathbf{B}},\ \mathbf{C}\bar{\mathbf{A
 2. 结构化参数化与高效算法：将 $\mathbf{A}$ 对角化或规范化为易于计算的形式，配合 FFT 等算法降低计算复杂度。
 
 
-![7.png](/assets/images/mamba/7.png)
-图 8：S4 论文对结构化状态空间模型的总览。左栏为连续形式 $\dot{x}=Ax+Bu,\ y=Cx+Du$；中栏说明 HiPPO 理论如何用特定基函数将长历史压缩进状态，蓝色曲线为输入信号，红色虚线为其记忆近似；右栏给出 S4 的离散表示，递推形式 $x=\bar{A}x+\bar{B}u$ 与卷积形式 $y=\bar{K}*u$ 相互对偶。三栏分别对应长程记忆的理论基础与高效计算两个方面。来源：Gu et al., 2021, arXiv:2111.00396，图 1。
+![9.png](/assets/images/mamba/9.png)
+图 10：S4 论文对结构化状态空间模型的总览。左栏为连续形式 $\dot{x}=Ax+Bu,\ y=Cx+Du$；中栏说明 HiPPO 理论如何用特定基函数将长历史压缩进状态，蓝色曲线为输入信号，红色虚线为其记忆近似；右栏给出 S4 的离散表示，递推形式 $x=\bar{A}x+\bar{B}u$ 与卷积形式 $y=\bar{K}*u$ 相互对偶。三栏分别对应长程记忆的理论基础与高效计算两个方面。来源：Gu et al., 2021, arXiv:2111.00396，图 1。
 
-![8.png](/assets/images/mamba/8.png)
-图 9：S4 论文的初始化消融实验。图中比较非结构化 SSM 在 CIFAR-10 上的验证准确率，蓝色、绿色与红色曲线分别对应 HiPPO、对角与随机初始化，虚线与实线分别对应冻结与训练 $\mathbf{A}$。仅改变 $\mathbf{A}$ 的初始化，准确率即出现明显差距，HiPPO 初始化在整个训练过程中保持领先。来源：Gu et al., 2021, arXiv:2111.00396，图 9。
+![10.png](/assets/images/mamba/10.png)
+图 11：S4 论文的初始化消融实验。图中比较非结构化 SSM 在 CIFAR-10 上的验证准确率，蓝色、绿色与红色曲线分别对应 HiPPO、对角与随机初始化，虚线与实线分别对应冻结与训练 $\mathbf{A}$。仅改变 $\mathbf{A}$ 的初始化，准确率即出现明显差距，HiPPO 初始化在整个训练过程中保持领先。来源：Gu et al., 2021, arXiv:2111.00396，图 9。
 
 S4 在 Long Range Arena（LRA）等长序列基准上以线性复杂度追平甚至超过 Transformer，带动了结构化 SSM 的研究。但 S4 及其后续工作（S5、H3、SaShiMi 等）都是线性时不变的：$\mathbf{A}, \mathbf{B}, \mathbf{C}, \Delta$ 对所有 token 均为固定常数，记忆规则不随输入内容改变。Mamba 的选择机制正是针对这一限制提出的。
 
@@ -231,8 +271,8 @@ class S4D(nn.Module):
 
 Mamba 在块结构上做了简化。论文将 Mamba 块视为 H3 块（当时多数 SSM 架构的基础）与门控 MLP 块的统一：
 
-![9.png](/assets/images/mamba/9.png)
-图 10：H3、门控 MLP 与 Mamba 块的对比。绿色为线性投影，蓝色为序列变换，橙色为非线性与门控。Mamba 将 H3 的第一个乘法门控替换为激活函数，并与门控 MLP 的 $\sigma$ 门控合并，得到单一同质块。图中卷积位于 SSM 之前：1D 因果卷积先提供局部上下文，使 $\Delta_t$ 的投影能够感知邻近 token，再由 SSM 承担长程选择性记忆。来源：Gu & Dao, 2023, arXiv:2312.00752，图 3。
+![11.png](/assets/images/mamba/11.png)
+图 12：H3、门控 MLP 与 Mamba 块的对比。绿色为线性投影，蓝色为序列变换，橙色为非线性与门控。Mamba 将 H3 的第一个乘法门控替换为激活函数，并与门控 MLP 的 $\sigma$ 门控合并，得到单一同质块。图中卷积位于 SSM 之前：1D 因果卷积先提供局部上下文，使 $\Delta_t$ 的投影能够感知邻近 token，再由 SSM 承担长程选择性记忆。来源：Gu & Dao, 2023, arXiv:2312.00752，图 3。
 
 Mamba 架构既不包含注意力，也不包含独立的 MLP 块，而是由同构的 Mamba 块重复堆叠，再配上 GPT 式的序列主干与语言模型头。数据通路依次为输入线性投影、1D 因果卷积、选择式 SSM、门控与输出投影。以下各节分别讨论选择机制的必要性（4.2）、参数化方式（4.3）与高效扫描算法（4.4），章末给出模型代码。
 
@@ -243,11 +283,11 @@ Mamba 论文指出，时不变模型无法进行基于内容的推理。这一�
 - 选择性复制（Selective Copying）：要求模型从输入中挑出被标记的 token 并复制。标记位置随机、间距不定，时不变系统无法根据内容决定记住什么、忽略什么；
 - 归纳头（Induction Heads）：在序列中遇到"…A…B"之后预测下一个 token 为 A。这一能力要求模型依据内容在上下文中检索并关联，同样需要时变参数。
 
-![10.gif](/assets/images/mamba/10.gif)
-图 11：时不变 SSM 在选择性复制任务上的失败。由于 $\mathbf{A},\mathbf{B},\mathbf{C}$ 对所有 token 相同，模型对全部输入施加同一套记忆规则，无法区分应当记住或忽略的内容，关键标记因而被噪声淹没。选择性机制的效果可对照图 14。来源：Grootendorst, 2024（动态示意图）。
+![12.gif](/assets/images/mamba/12.gif)
+图 13：时不变 SSM 在选择性复制任务上的失败。由于 $\mathbf{A},\mathbf{B},\mathbf{C}$ 对所有 token 相同，模型对全部输入施加同一套记忆规则，无法区分应当记住或忽略的内容，关键标记因而被噪声淹没。选择性机制的效果可对照图 16。来源：Grootendorst, 2024（动态示意图）。
 
-![11.png](/assets/images/mamba/11.png)
-图 12：选择性复制任务。左侧标准复制任务中 token 等间距出现，卷积或线性递推凭固定模式即可解决；右上选择性复制任务中目标 token 被随机噪声包围且间距不定，固定规则失效。论文据此指出，只有输入依赖（input-dependent）的时变模型才能胜任此类任务。来源：Gu & Dao, 2023, arXiv:2312.00752，图 2。
+![13.png](/assets/images/mamba/13.png)
+图 14：选择性复制任务。左侧标准复制任务中 token 等间距出现，卷积或线性递推凭固定模式即可解决；右上选择性复制任务中目标 token 被随机噪声包围且间距不定，固定规则失效。论文据此指出，只有输入依赖（input-dependent）的时变模型才能胜任此类任务。来源：Gu & Dao, 2023, arXiv:2312.00752，图 2。
 
 ## 4.3 选择机制：让参数成为输入的函数
 
@@ -263,13 +303,13 @@ $$
 
 其中 $s_B, s_C, s_\Delta$ 通常为线性投影，$\tau_\Delta$ 常取 softplus。步长 $\Delta_t$ 在选择机制中作用最大：它决定当前 token 更倾向于写入新输入，还是保留已有状态。$B_t$ 与 $C_t$ 分别控制信息的写入与读出。三者共同作用，使模型能依据当前 token 的内容决定写入哪些信息、遗忘哪些信息。
 
-图 13 对比了时不变的 S4 与选择性的 S6。
+图 15 对比了时不变的 S4 与选择性的 S6。
 
-![12.png](/assets/images/mamba/12.png)
-图 13：选择性状态空间模型。中间红色标注的 $B_t, C_t, \Delta_t$ 改为由输入 $x_t$ 投影得到，构成选择机制。其中 $\Delta_t$ 决定状态更新步长，取值越大越倾向于重写记忆，越小越倾向于保留历史。右下角金字塔表示硬件层级：状态维度 $N$ 远大于输入维度，若写入 HBM 将显著拖慢计算，Mamba 改为在 SRAM 中即时重算。来源：Gu & Dao, 2023, arXiv:2312.00752，图 1。
+![14.png](/assets/images/mamba/14.png)
+图 15：选择性状态空间模型。中间红色标注的 $B_t, C_t, \Delta_t$ 改为由输入 $x_t$ 投影得到，构成选择机制。其中 $\Delta_t$ 决定状态更新步长，取值越大越倾向于重写记忆，越小越倾向于保留历史。右下角金字塔表示硬件层级：状态维度 $N$ 远大于输入维度，若写入 HBM 将显著拖慢计算，Mamba 改为在 SRAM 中即时重算。来源：Gu & Dao, 2023, arXiv:2312.00752，图 1。
 
-![13.gif](/assets/images/mamba/13.gif)
-图 14：选择性 SSM 的动态效果。参数随输入变化后，只有部分 token 被写入状态，其余被跳过。与图 11 的均匀处理相比，状态成为经过筛选的摘要，而非全量历史的平均。这一性质也解释了 Mamba 为何能从 256 的训练长度外推至百万长度（图 18）。来源：Grootendorst, 2024（动态示意图）。
+![15.gif](/assets/images/mamba/15.gif)
+图 16：选择性 SSM 的动态效果。参数随输入变化后，只有部分 token 被写入状态，其余被跳过。与图 13 的均匀处理相比，状态成为经过筛选的摘要，而非全量历史的平均。这一性质也解释了 Mamba 为何能从 256 的训练长度外推至百万长度（图 20）。来源：Grootendorst, 2024（动态示意图）。
 
 ## 4.4 硬件感知算法
 
@@ -281,8 +321,8 @@ Mamba 为此设计了硬件感知算法，思路与 FlashAttention 一致，即�
 2. 核融合（kernel fusion）：将离散化、递推与输出投影等步骤融合进单个 CUDA kernel；
 3. 在 SRAM 中重算：离散化后的 $\bar{\mathbf{A}}, \bar{\mathbf{B}}$ 维度远大于输入（状态扩展因子 $N$ 通常取 16），与其在 HBM 中反复读写，不如在片上 SRAM 中按需重算。
 
-![14.gif](/assets/images/mamba/14.gif)
-图 15：Mamba 的硬件感知设计。输入与输出需要经过较慢的 HBM，扩展后的状态则在片上 SRAM 内计算并立即使用。核融合将离散化、扫描与输出投影合并为单个 CUDA kernel，避免中间结果写回显存。该思路与 FlashAttention 不生成完整注意力矩阵的做法一致，是 S6 在失去卷积形式后仍能高效训练的原因。来源：Grootendorst, 2024（动态示意图）。
+![16.gif](/assets/images/mamba/16.gif)
+图 17：Mamba 的硬件感知设计。输入与输出需要经过较慢的 HBM，扩展后的状态则在片上 SRAM 内计算并立即使用。核融合将离散化、扫描与输出投影合并为单个 CUDA kernel，避免中间结果写回显存。该思路与 FlashAttention 不生成完整注意力矩阵的做法一致，是 S6 在失去卷积形式后仍能高效训练的原因。来源：Grootendorst, 2024（动态示意图）。
 
 论文 Algorithm 2 给出了这一过程，即 S6 选择性扫描：
 
@@ -304,20 +344,20 @@ Output: y : (B, L, D)
 
 Mamba 在效率、扩展性与多模态任务上均进行了评估。
 
-效率方面，Mamba 作为循环模型，推理吞吐约为同尺寸 Transformer 的 5 倍，其扫描实现比标准实现快约 40 倍（图 16）。
-
-![15.png](/assets/images/mamba/15.png)
-图 16：效率基准。左图为训练时间随序列长度的变化，Mamba 的扫描实现在长序列上显著快于标准 PyTorch 扫描与卷积，并在 128k、256k 处仍可运行，而基线已内存溢出。右图为推理吞吐，Transformer 因 KV cache 增长而随长度下降，Mamba 只维护固定状态，吞吐基本恒定。来源：Gu & Dao, 2023, arXiv:2312.00752，图 12。
-
-扩展性方面，在 125M 至 1.3B 规模上，Mamba 的扩展曲线优于其他无注意力模型，并首次追平增强版 Transformer 基线（Transformer++），且序列越长优势越明显（图 17）。
-
-![16.png](/assets/images/mamba/16.png)
-图 17：Pile 上的规模定律。横轴为模型参数量，纵轴为验证集困惑度。Mamba 曲线在各尺寸上均低于其他无注意力模型，并在较大尺寸上逼近乃至超过 Transformer++。右图显示序列越长，Mamba 相对基线的优势越明显，说明选择机制的收益随上下文长度增加而放大。来源：Gu & Dao, 2023, arXiv:2312.00752，图 6。
-
-合成任务方面，Mamba 在归纳头任务上从训练长度 256 外推至 100 万，仍保持较高准确率（图 18）。
+效率方面，Mamba 作为循环模型，推理吞吐约为同尺寸 Transformer 的 5 倍，其扫描实现比标准实现快约 40 倍（图 18）。
 
 ![17.png](/assets/images/mamba/17.png)
-图 18：归纳头任务。模型在长度 $2^8=256$ 上训练，在最长 $2^{20}$ 的序列上测试。Mamba 在各测试长度上保持接近 100% 的准确率，其他模型则准确率下降或直接内存溢出（图中 × 标记）。这表明基于内容的选择性记忆带来了实际的长度泛化能力。来源：Gu & Dao, 2023, arXiv:2312.00752，图 5。
+图 18：效率基准。左图为训练时间随序列长度的变化，Mamba 的扫描实现在长序列上显著快于标准 PyTorch 扫描与卷积，并在 128k、256k 处仍可运行，而基线已内存溢出。右图为推理吞吐，Transformer 因 KV cache 增长而随长度下降，Mamba 只维护固定状态，吞吐基本恒定。来源：Gu & Dao, 2023, arXiv:2312.00752，图 12。
+
+扩展性方面，在 125M 至 1.3B 规模上，Mamba 的扩展曲线优于其他无注意力模型，并首次追平增强版 Transformer 基线（Transformer++），且序列越长优势越明显（图 19）。
+
+![18.png](/assets/images/mamba/18.png)
+图 19：Pile 上的规模定律。横轴为模型参数量，纵轴为验证集困惑度。Mamba 曲线在各尺寸上均低于其他无注意力模型，并在较大尺寸上逼近乃至超过 Transformer++。右图显示序列越长，Mamba 相对基线的优势越明显，说明选择机制的收益随上下文长度增加而放大。来源：Gu & Dao, 2023, arXiv:2312.00752，图 6。
+
+合成任务方面，Mamba 在归纳头任务上从训练长度 256 外推至 100 万，仍保持较高准确率（图 20）。
+
+![19.png](/assets/images/mamba/19.png)
+图 20：归纳头任务。模型在长度 $2^8=256$ 上训练，在最长 $2^{20}$ 的序列上测试。Mamba 在各测试长度上保持接近 100% 的准确率，其他模型则准确率下降或直接内存溢出（图中 × 标记）。这表明基于内容的选择性记忆带来了实际的长度泛化能力。来源：Gu & Dao, 2023, arXiv:2312.00752，图 5。
 
 多模态方面，3B 规模的语言模型优于同尺寸 Transformer 并追平两倍尺寸模型，音频自回归建模优于 SaShiMi，基因组 DNA 分类亦取得当时最优结果。
 
@@ -369,7 +409,7 @@ class Mamba(nn.Module):
         return self.out_proj(rearrange(y, "b d l -> b l d"))
 ```
 
-输入投影、因果卷积、选择性 SSM、门控与输出投影与 4.1 节的架构图一一对应，其中 `x_proj` 与 `dt_proj` 负责生成图 13 中以红色标出的 $\Delta_t, B_t, C_t$。
+输入投影、因果卷积、选择性 SSM、门控与输出投影与 4.1 节的架构图一一对应，其中 `x_proj` 与 `dt_proj` 负责生成图 15 中以红色标出的 $\Delta_t, B_t, C_t$。
 
 # 五. Mamba-2
 
@@ -379,8 +419,8 @@ Mamba-1 的贡献主要来自算法与系统层面的设计，Mamba-2 则补充�
 
 Mamba-2 在 Mamba-1 的基础上进一步简化块结构：去掉顺序的线性投影，在块开头一次性生成 SSM 参数 $A,B,C$；引入 NormFormer 式的额外归一化以提高训练稳定性；并采用多头结构，其中 $B,C$ 投影仅共享单个头。
 
-![18.png](/assets/images/mamba/18.png)
-图 19：Mamba-2 块。与图 10 的 Mamba-1 块相比，$A,B,C$ 在块开头一次性生成，不再由 SSM 输入的投影逐点产生；$B,C$ 投影共享单头，$A$ 则每头独立。新增的归一化层提高了大模型训练的稳定性，这些改动也使块更易于张量并行，并有利于 SSD 的矩阵乘实现。来源：Dao & Gu, 2024, arXiv:2405.21060，图 6。
+![20.png](/assets/images/mamba/20.png)
+图 21：Mamba-2 块。与图 12 的 Mamba-1 块相比，$A,B,C$ 在块开头一次性生成，不再由 SSM 输入的投影逐点产生；$B,C$ 投影共享单头，$A$ 则每头独立。新增的归一化层提高了大模型训练的稳定性，这些改动也使块更易于张量并行，并有利于 SSD 的矩阵乘实现。来源：Dao & Gu, 2024, arXiv:2405.21060，图 6。
 
 以下先讨论 SSM 与注意力的对偶性（5.2），再介绍 SSD 层（5.3）与效率评估（5.4），章末给出模型代码。
 
@@ -388,22 +428,22 @@ Mamba-2 在 Mamba-1 的基础上进一步简化块结构：去掉顺序的线性
 
 Mamba-2 的出发点如下：把 SSM 看作序列变换时，它等价于矩阵乘法 $y = \mathbf{M} x$，其中变换矩阵 $\mathbf{M}$ 是半可分矩阵（semiseparable matrix），即各子矩阵均为低秩的秩结构矩阵。注意力机制 $\mathrm{softmax}(QK^{\top})V$ 同样是矩阵变换，只是其权重由 $Q, K$ 动态构造。
 
-![19.png](/assets/images/mamba/19.png)
-图 20：结构化状态空间对偶性（SSD）的总览。论文以结构化矩阵为桥梁连接 SSM 与注意力：SSM 对应半可分矩阵，注意力对应结构化掩码注意力（SMA），二者交集即为 SSD。三条红边分别对应论文第 3、4、5 节，两个蓝色箭头指向高效算法（第 6 节）与 Mamba-2（第 7 节）。来源：Dao & Gu, 2024, arXiv:2405.21060，图 1。
+![21.png](/assets/images/mamba/21.png)
+图 22：结构化状态空间对偶性（SSD）的总览。论文以结构化矩阵为桥梁连接 SSM 与注意力：SSM 对应半可分矩阵，注意力对应结构化掩码注意力（SMA），二者交集即为 SSD。三条红边分别对应论文第 3、4、5 节，两个蓝色箭头指向高效算法（第 6 节）与 Mamba-2（第 7 节）。来源：Dao & Gu, 2024, arXiv:2405.21060，图 1。
 
 这一框架称为状态空间对偶性（State Space Duality, SSD），其要点有二：
 
 - SSM 的递推形式与矩阵的块分解形式可以相互转换；
 - 注意力可视为 SSD 在标量结构化情形下的特例，换言之，SSD 是带衰减的线性注意力的结构化推广。
 
-![20.png](/assets/images/mamba/20.png)
-图 21：作为半可分矩阵的状态空间模型。左图为序列变换 $y=\mathbf{M}x$ 的矩阵 $\mathbf{M}$，右图用彩色下三角分块表示其半可分结构：任意子矩阵的秩都被较小的常数界定。这一低秩结构是 SSM 能以 $O(L\cdot N)$ 而非 $O(L^2)$ 计算的数学原因。来源：Dao & Gu, 2024, arXiv:2405.21060，图 2。
-
-![21.png](/assets/images/mamba/21.png)
-图 22：结构化掩码注意力（SMA）。对任意结构化矩阵 $L$，SMA 将注意力矩阵写为 $QK^{\top}$ 与 $L$ 的逐元素乘积。两种收缩顺序在数学上等价：先计算 $QK^{\top}$ 得到二次复杂度形式，先利用 $L$ 的结构展开则得到线性形式。线性注意力与 SSM 因而可视为同一族算子的不同实例。来源：Dao & Gu, 2024, arXiv:2405.21060，图 3。
-
 ![22.png](/assets/images/mamba/22.png)
-图 23：SSM 与 SMA 的对偶关系。左右两栏以对应符号写出两者的线性形式与二次形式，中间韦恩图表示其交集为 SSD。同一模型既可写成递推也可写成矩阵乘，因此可按硬件需求选择形式：训练采用分块矩阵乘，推理采用递推。来源：Dao & Gu, 2024, arXiv:2405.21060，图 4。
+图 23：作为半可分矩阵的状态空间模型。左图为序列变换 $y=\mathbf{M}x$ 的矩阵 $\mathbf{M}$，右图用彩色下三角分块表示其半可分结构：任意子矩阵的秩都被较小的常数界定。这一低秩结构是 SSM 能以 $O(L\cdot N)$ 而非 $O(L^2)$ 计算的数学原因。来源：Dao & Gu, 2024, arXiv:2405.21060，图 2。
+
+![23.png](/assets/images/mamba/23.png)
+图 24：结构化掩码注意力（SMA）。对任意结构化矩阵 $L$，SMA 将注意力矩阵写为 $QK^{\top}$ 与 $L$ 的逐元素乘积。两种收缩顺序在数学上等价：先计算 $QK^{\top}$ 得到二次复杂度形式，先利用 $L$ 的结构展开则得到线性形式。线性注意力与 SSM 因而可视为同一族算子的不同实例。来源：Dao & Gu, 2024, arXiv:2405.21060，图 3。
+
+![24.png](/assets/images/mamba/24.png)
+图 25：SSM 与 SMA 的对偶关系。左右两栏以对应符号写出两者的线性形式与二次形式，中间韦恩图表示其交集为 SSD。同一模型既可写成递推也可写成矩阵乘，因此可按硬件需求选择形式：训练采用分块矩阵乘，推理采用递推。来源：Dao & Gu, 2024, arXiv:2405.21060，图 4。
 
 ## 5.3 SSD 层：更快的选择式 SSM
 
@@ -440,15 +480,15 @@ def ssd_minimal_discrete(X, A, B, C, block_len, initial_states=None):
     return rearrange(Y_diag + Y_off, "b c l h p -> b (c l) h p"), final_state
 ```
 
-![23.png](/assets/images/mamba/23.png)
-图 24：SSD 算法。序列被划分为若干块，每块对应矩阵的一个对角块与一个离对角块。对角块通过矩阵乘并行计算，对应代码中的 Y_diag；离对角块依靠状态传递，对应 Y_off 与 states。GPU 更适合大块矩阵乘而非细粒度逐元素递推，这解释了 SSD 相对 Mamba-1 扫描的加速。来源：Dao & Gu, 2024, arXiv:2405.21060，图 5。
+![25.png](/assets/images/mamba/25.png)
+图 26：SSD 算法。序列被划分为若干块，每块对应矩阵的一个对角块与一个离对角块。对角块通过矩阵乘并行计算，对应代码中的 Y_diag；离对角块依靠状态传递，对应 Y_off 与 states。GPU 更适合大块矩阵乘而非细粒度逐元素递推，这解释了 SSD 相对 Mamba-1 扫描的加速。来源：Dao & Gu, 2024, arXiv:2405.21060，图 5。
 
 ## 5.4 结果
 
 SSD 核心层比 Mamba 的融合扫描快 2 至 8 倍，在 2k 及以上的序列长度上快于 FlashAttention-2，语言建模性能则与 Transformer 相当。
 
-![24.png](/assets/images/mamba/24.png)
-图 25：SSD 效率基准。左图在不同状态扩展因子 $N$ 下比较 SSD、Mamba 扫描、卷积与 FlashAttention-2：$N=64$ 时 SSD 比 Mamba 融合扫描快 2 至 8 倍，并在序列长度不短于 2k 后超过 FlashAttention-2。右图显示随 $N$ 增大，Mamba 扫描耗时近似线性上升而 SSD 基本不变，因为状态维度被并入矩阵乘的维度。来源：Dao & Gu, 2024, arXiv:2405.21060，图 10。
+![26.png](/assets/images/mamba/26.png)
+图 27：SSD 效率基准。左图在不同状态扩展因子 $N$ 下比较 SSD、Mamba 扫描、卷积与 FlashAttention-2：$N=64$ 时 SSD 比 Mamba 融合扫描快 2 至 8 倍，并在序列长度不短于 2k 后超过 FlashAttention-2。右图显示随 $N$ 增大，Mamba 扫描耗时近似线性上升而 SSD 基本不变，因为状态维度被并入矩阵乘的维度。来源：Dao & Gu, 2024, arXiv:2405.21060，图 10。
 
 除速度外，Mamba-2 首次在数学上将 SSM 与注意力纳入同一框架，为讨论线性模型能否替代注意力提供了理论依据，也直接启发了此后将 SSD 与注意力混合的架构。
 
@@ -511,8 +551,8 @@ Mamba-3 的设计重点由训练效率转向推理效率（inference-first）。
 
 Mamba-3 的块在 Mamba-2 之上叠加了多项改动：数据依赖的 RoPE、指数梯形离散化、BC 偏置与 QK 归一化，以及可选的 MIMO 投影。
 
-![25.png](/assets/images/mamba/25.png)
-图 26：Mamba-2 与 Mamba-3 块的对比。Mamba-3 在 SSM 之前加入数据依赖的 RoPE（图中带 $\Theta$ 的模块），在两端加入可选的 MIMO 投影（黄色），并增加 QK 归一化与可学习偏置，离散化则改为指数梯形法。这些模块大多可在推理时并入权重或以较低开销计算，因此解码延迟基本不变。来源：Lahoti et al., 2026, arXiv:2603.15569，图 2。
+![27.png](/assets/images/mamba/27.png)
+图 28：Mamba-2 与 Mamba-3 块的对比。Mamba-3 在 SSM 之前加入数据依赖的 RoPE（图中带 $\Theta$ 的模块），在两端加入可选的 MIMO 投影（黄色），并增加 QK 归一化与可学习偏置，离散化则改为指数梯形法。这些模块大多可在推理时并入权重或以较低开销计算，因此解码延迟基本不变。来源：Lahoti et al., 2026, arXiv:2603.15569，图 2。
 
 以下各节依次讨论梯形离散化（6.2）、复数状态与 RoPE（6.3）、MIMO（6.4），随后给出实验结果与模型代码。
 
@@ -524,8 +564,8 @@ $$\text{Euler: 端点保持} \quad \longleftrightarrow \quad \text{Trapezoidal: 
 
 由此得到的递推形式是 Mamba-2 递推的严格超集，且可写成卷积形式。配合作用于 $B,C$ 的偏置项，实验表明它甚至可以替代语言建模中普遍使用的短因果卷积。
 
-![26.png](/assets/images/mamba/26.png)
-图 27：指数梯形规则诱导的结构化掩码（左）与欧拉、梯形积分对比（右）。右图中欧拉法只取左端点，呈台阶状，梯形法取两端点平均，呈斜线。左图显示由此得到的结构化掩码为衰减掩码与双带卷积掩码的乘积；双带结构使递推能够同时利用当前与前一个位置，从而在不引入额外短卷积的情况下获得局部上下文。来源：Lahoti et al., 2026, arXiv:2603.15569，图 1。
+![28.png](/assets/images/mamba/28.png)
+图 29：指数梯形规则诱导的结构化掩码（左）与欧拉、梯形积分对比（右）。右图中欧拉法只取左端点，呈台阶状，梯形法取两端点平均，呈斜线。左图显示由此得到的结构化掩码为衰减掩码与双带卷积掩码的乘积；双带结构使递推能够同时利用当前与前一个位置，从而在不引入额外短卷积的情况下获得局部上下文。来源：Lahoti et al., 2026, arXiv:2603.15569，图 1。
 
 ## 6.3 复数状态与旋转位置编码
 
@@ -535,8 +575,8 @@ Mamba-3 将底层 SSM 推广为复值结构，得到表达能力更强的状态�
 
 传统 SSM 为单输入单输出（SISO），每个状态通道独立处理一个输入。Mamba-3 引入多输入多输出（MIMO）形式，通过秩 $R$ 的投影让多个输入与输出共享状态。由于解码等内存受限阶段的算术强度随 $R$ 线性提升，这一改动可在不增加解码延迟的前提下提高硬件利用率。
 
-![27.png](/assets/images/mamba/27.png)
-图 28：状态规模与预训练困惑度的 Pareto 前沿。横轴为相对总状态大小（对数刻度），纵轴为预训练困惑度，越靠左下越优。绿色的 Mamba-3 MIMO 曲线位于橙色 Mamba-3 之下，说明在相同状态大小、即相同解码成本下，MIMO 可获得更低的困惑度；蓝色 Mamba-2 与红色 Gated DeltaNet 在同等状态下均落后于两者。来源：Lahoti et al., 2026, arXiv:2603.15569，附录图 6。
+![29.png](/assets/images/mamba/29.png)
+图 30：状态规模与预训练困惑度的 Pareto 前沿。横轴为相对总状态大小（对数刻度），纵轴为预训练困惑度，越靠左下越优。绿色的 Mamba-3 MIMO 曲线位于橙色 Mamba-3 之下，说明在相同状态大小、即相同解码成本下，MIMO 可获得更低的困惑度；蓝色 Mamba-2 与红色 Gated DeltaNet 在同等状态下均落后于两者。来源：Lahoti et al., 2026, arXiv:2603.15569，附录图 6。
 
 ## 6.5 实验结果
 
@@ -544,11 +584,11 @@ Mamba-3 将底层 SSM 推广为复值结构，得到表达能力更强的状态�
 - 在状态规模实验中，Mamba-3 仅使用 Mamba-2 一半的状态大小即可达到相当的困惑度；
 - 在长序列上，Mamba-3 的端到端延迟约为 Transformer 的七分之一。
 
-![28.png](/assets/images/mamba/28.png)
-图 29：状态规模与预训练困惑度的 Pareto 前沿（Mamba 系列对比）。Mamba-3 曲线整体位于 Mamba-2 与 GDN 之下，达到同样困惑度所需状态约为其一半；MIMO 变体在相同状态大小下进一步降低困惑度，将前沿继续向左下推进。来源：Lahoti et al., 2026, arXiv:2603.15569，图 3。
+![30.png](/assets/images/mamba/30.png)
+图 31：状态规模与预训练困惑度的 Pareto 前沿（Mamba 系列对比）。Mamba-3 曲线整体位于 Mamba-2 与 GDN 之下，达到同样困惑度所需状态约为其一半；MIMO 变体在相同状态大小下进一步降低困惑度，将前沿继续向左下推进。来源：Lahoti et al., 2026, arXiv:2603.15569，图 3。
 
-![29.png](/assets/images/mamba/29.png)
-图 30：长度外推。预训练 1.5B 模型在不同上下文长度上的困惑度。Mamba-3 在训练长度之外仍保持平稳，Mamba-2 则在较长上下文处明显上升。该结果表明复数状态与数据依赖 RoPE 改善了线性模型的长度泛化能力。来源：Lahoti et al., 2026, arXiv:2603.15569，图 4。
+![31.png](/assets/images/mamba/31.png)
+图 32：长度外推。预训练 1.5B 模型在不同上下文长度上的困惑度。Mamba-3 在训练长度之外仍保持平稳，Mamba-2 则在较长上下文处明显上升。该结果表明复数状态与数据依赖 RoPE 改善了线性模型的长度泛化能力。来源：Lahoti et al., 2026, arXiv:2603.15569，图 4。
 
 ## 6.6 模型代码实现
 
@@ -619,7 +659,11 @@ class Mamba3(nn.Module):
 - 理论方面，Mamba-2 揭示的 SSM 与注意力对偶性表明，二者属于同一结构化矩阵谱系，因此更可能走向混合而非相互取代；
 - 能力方面，Mamba-3 改善了状态追踪与长度外推等线性模型的传统弱项，并在 1.5B 规模上追平乃至超过较强的基线模型。
 
-不过，要撼动 Transformer 的主导地位，Mamba 仍需解决训练生态问题，包括内核实现、并行策略与混合精度稳定性，并接受数百亿乃至千亿参数规模的验证。工业界的近期实践也印证了融合的趋势：AI21 的 Jamba、Zyphra 的 Zamba 等模型已将状态空间层与注意力层交替堆叠，MiniMax-01 则混合使用线性注意力与 softmax 注意力。就此而言，Mamba 对 Transformer 的挑战更可能体现为架构融合，而非整体替代。
+不过，要撼动 Transformer 的主导地位，Mamba 仍需解决训练生态问题，包括内核实现、并行策略与混合精度稳定性，并接受更大规模的验证。工业界的近期实践已经给出答案：架构融合是大势所趋。
+
+早期的探索以状态空间层与注意力的交替堆叠为主。AI21 的 Jamba、Zyphra 的 Zamba 将 SSM 层插入 Transformer 主干，MiniMax-01 则混合使用线性注意力与 softmax 注意力。近两年的旗舰模型走得更远，把线性组件推向了核心位置。阿里的 Qwen3-Next（2025 年 9 月）采用 Gated DeltaNet 与门控注意力按 3:1 混合的架构，80B 总参数仅激活 3B，在 32K 以上上下文的推理吞吐达到同代密集模型的十倍以上。月之暗面的 Kimi K3（2026 年 7 月）则以 Kimi Delta Attention（KDA）为注意力的基础，配合注意力残差扩展到 2.8 万亿参数。KDA 与 Qwen 所用的 Gated DeltaNet 同属门控 Delta 规则家族，而 DeltaNet 本身正是第 5 章所述 SSM 与注意力对偶性在结构化矩阵谱系上的延伸。从 Mamba 的选择机制到这些工业模型，线性复杂度与可召回性之间的取舍逐步被拆解为可组合的模块。
+
+就此而言，Mamba 对 Transformer 的挑战并未以整体替代的方式实现，而是通过对偶性所揭示的共同结构，渗透进主流架构的设计之中。
 
 # 参考文献
 
