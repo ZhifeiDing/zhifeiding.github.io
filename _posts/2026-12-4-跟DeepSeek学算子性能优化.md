@@ -413,7 +413,7 @@ static void launch_dispatch(..., const int& num_ub_bytes, const int& num_vec_cor
     // JIT 编译（DeepJIT，模板参数实例化 Ascend C kernel）
     const auto kernel = jit->compile("dispatch", std::format(R"(
         static void __instantiate_kernel() {{
-            auto ptr = reinterpret_cast<void*>(&dispatch_impl<{}, {}, ...>);
+            auto ptr = reinterpret_cast<void*>(&dispatch_impl<\{\}, \{\}, ...>);
         }})", num_ranks, num_experts, num_topk, ...));
     // 启动：num_blocks = num_vec_cores，num_ubuf_bytes = num_ub_bytes
     jit->launch(kernel,
