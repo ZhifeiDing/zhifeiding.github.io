@@ -14,7 +14,7 @@
 - **第 3 章　Prefix Caching 原理**：从自注意力的形式化表述出发，证明前缀 KV 的等价性，介绍分块哈希、前缀树索引、命中与逐出策略，并讨论正确性与性能边界。这一章建立第 4、5 章所需的共同概念框架。
 - **第 4 章　SGLang**：介绍结构化语言模型程序如何天然产生大量可复用前缀，以及 RadixAttention 如何以基数树（Radix Tree）组织 KV Cache，并实现缓存感知调度 [1][3]；4.6 节进一步讨论混合模型中线性层状态的前缀缓存。
 - **第 5 章　vLLM**：回顾 PagedAttention 的分页式显存管理，进而说明 Automatic Prefix Caching 如何在块级哈希之上实现内容寻址的缓存复用，并与 SGLang 的方案做工程权衡对比 [2][4]；5.6 节介绍混合 KV 缓存管理与 ReplaySSM。
-- **第 6 章　参考文献**：列出文中引用的论文与资料，供读者进一步查证。
+- **参考文献**：列出文中引用的论文与资料，供读者进一步查证。
 
 ## 2 推理基础：Prefill、Decode 与 KV Cache
 
@@ -203,9 +203,7 @@ Prefix Caching 的收益诱人，但正确性依赖若干容易被忽视的前�
 
 代价同样存在：哈希计算与索引维护带来 CPU 开销；缓存条目占用显存，压缩了可用于并发请求的 KV 预算；缓存命中需要把请求调度到持有对应 KV 的工作节点，可能限制调度自由度；频繁逐出会使命中率骤降。因此，当请求前缀高度同质（如固定系统提示、少样本示例、多轮对话、结构化程序）时，Prefix Caching 收益最大；当 Prompt 短小且彼此无关时，其收益可能无法覆盖元数据开销。
 
-### 3.8 本章小结
-
-本章从自注意力的因果结构出发，证明了前缀 KV 的不变性（命题 3.1），据此把 Prefix Caching 建立为“跨请求复用公共前缀 KV”的机制；随后介绍了分块哈希、基数树索引、LRU 逐出与引用计数，并讨论了位置编码、命名空间、隐私等正确性边界。这些概念构成第 4、5 章的共同语言：SGLang 以基数树为核心组织缓存，vLLM 则以分页块与内容寻址哈希为核心，二者在本章框架下只是不同的工程实现路径。
+以上关于收益与代价的讨论，与此前的因果结构、前缀不变性（命题 3.1）、分块哈希、基数树索引，以及命中判定、逐出与命名空间等正确性条件一起，勾勒出一套贯穿后续两章的共同框架。在这套框架下，SGLang 与 vLLM 的差异更多是工程抽象的选择——前者以基数树为核心组织缓存，后者以分页块与内容寻址哈希为核心；二者复用的，都是跨请求的公共前缀 KV。第 4 章与第 5 章将依次展开这两条实现路径。
 
 ## 4 SGLang
 
@@ -313,17 +311,33 @@ RadixAttention 的优势在于：显式的树结构让“哪些前缀被共享�
 
 **内存池的组织。** SGLang 把显存划为 Mamba 池与 KV 缓存池两个固定大小的区域，避免任一方无界增长触发显存溢出（Out Of Memory, OOM），并通过 `--mamba-full-memory-ratio` 调整比例。`HybridReqToTokenPool` 将 Mamba 状态按请求级绑定，`HybridLinearKVPool` 则把逻辑层 ID 映射到 KV 池中的实际层索引——线性层不分配 KV，只读写 Mamba 池中的状态。为应对负载在两类池之间的偏斜，SGLang 借助 CUDA 虚拟内存管理构建弹性内存池，实现可调整大小的张量：预先保留虚拟地址空间，按需映射或取消映射物理页；集中控制模块在池耗尽时选出利用率最低者将其缩小，并授权另一池扩展 [6]。请求级绑定还意味着 Mamba 状态随请求生命周期存活，前缀命中后的状态复制必须发生在插入路径上，而不能沿用全注意力层那种只读引用的语义。
 
+上述两类池的分工，以及请求级、令牌级两种映射的关系，如图 4-3 所示。
+
+![4.png](/assets/images/prefix/4.png)
+
+**图 4-3　混合模型的内存池布局与请求级、令牌级映射关系（来源：SGLang 团队官方博客 [6]）**
+
+图 4-4 给出这一伸缩过程：集中控制模块把 Mamba 池的块 3、4 经 `cuMemUnmap` 与 `cuMemRelease` 释放回 CUDA 显存，同时为 KV 缓存池的块 10 至 13 经 `cuMemCreate` 与 `cuMemMap` 完成扩展。
+
+![5.png](/assets/images/prefix/5.png)
+
+**图 4-4　借助 CUDA 虚拟内存的弹性内存池伸缩（来源：SGLang 团队官方博客 [6]）**
+
 **前缀缓存的难题。** 在全注意力层，缓存一个前缀等于保存一组只读 KV；在 SSM 层，状态 $S$ 是递推的累积结果。三点使其难以套用第 3 章的前缀等价性：状态就地更新后无法回滚到较早前缀；单个状态比单 Token 的 KV 大几个数量级；多数 SSM 前向核是“要么全部复用、要么全部重算”的粗粒度 [6]。
 
 **MambaRadixCache。** SGLang 的应对是把基数树扩展为混合缓存 [6]。匹配（match）返回 Mamba 状态非 `None` 且键为输入前缀的最佳节点，并从树中复制该状态——复制而非直接引用，是因为后续请求会就地改写它。插入（insert）在分块 Prefill 或 Decode 完成后同时插入 KV 与 Mamba 状态，新状态由请求 fork 出检查点。逐出（evict）维护两条独立的 LRU 链：KV 必须从叶子向根依次逐出以维持前缀结构完整，Mamba 状态则可从任意节点逐出。这一设计无需修改线性注意力核便能让混合模型受益于前缀缓存。
+
+图 4-5 给出 MambaRadixCache 的结构：基数树节点同时标注 Mamba 状态索引与 KV 缓存索引，匹配与插入沿箭头完成状态复制与分叉；下方两条独立的 LRU 链分别管理 Mamba 状态与 KV 块，使二者的逐出次序互不牵制。
+
+![6.png](/assets/images/prefix/6.png)
+
+**图 4-5　MambaRadixCache 的基数树与双 LRU 链（来源：SGLang 团队官方博客 [6]）**
 
 投机解码（Speculative Decoding）进一步暴露状态的副作用：被拒绝的草稿 Token 无法回滚，Eagle-Tree 式的掩码与 SSM 不兼容。SGLang 为每个草稿 Token 分配独立的 Mamba 缓存槽存放专属状态，接受序列后把最后一个被接受的槽提升为主状态；Top-K 大于 1 时预计算父索引，按 $S_{\text{new}} = S_{\text{parent}} + v_{\text{new}} k_{\text{new}}^\top$ 逐槽更新。在 Prefill–Decode 解耦（PD Disaggregation）中，传输协议除分页 KV 外还需并行传输 Mamba 的卷积与时序状态；Mamba 状态须原子传输（KV 可增量流式），由 `dst_state_indices` 标识目标槽 [6]。
 
 另有一条不搬运状态的思路——ReplaySSM：它缓存 SSM 的输入而非状态，同时缓解回滚、显存流量与量化误差三个问题。因该方案已集成进 vLLM，留待第 5.6 节展开 [5]。
 
-### 4.7 本章小结
-
-本章介绍了 SGLang 如何把结构化语言模型程序与 Prefix Caching 协同设计：RadixAttention 以基数树组织 KV Cache，通过匹配—扩展—逐出三步实现前缀复用；缓存感知调度进一步把命中长度纳入调度决策，提升命中率。随后把讨论从全注意力扩展到混合模型：MambaRadixCache 以复制状态与双 LRU 链适配线性层的就地更新，并在投机解码与 PD 解耦中处理状态副作用。下一章转向 vLLM，考察另一条以分页显存与内容寻址哈希为核心的实现路径，并在第 5.5 节对二者作系统对比。
+贯穿本章各机制的是同一条主线：把程序的语义结构转化为运行时可调度的缓存资产——结构化程序提供稳定的共享前缀，RadixAttention 以基数树承载它，缓存感知调度把命中长度变为优先级信号，MambaRadixCache 则在不可回滚的线性层状态上延续同一前缀语义。这条路径以树为一等抽象，代价是围绕它维护元数据并处理分裂与状态副作用。vLLM 则从分页显存与内容寻址哈希切入，抵达同样的前缀复用目标；两条路径将在第 5.5 节作系统对比。
 
 ## 5 vLLM
 
@@ -331,7 +345,7 @@ RadixAttention 的优势在于：显式的树结构让“哪些前缀被共享�
 
 vLLM 的显存管理建立在 **PagedAttention** 之上 [2]。传统实现为每个请求预留一段连续的 KV 显存，长度按最大生成长度估计，导致两类浪费：**内部碎片**（实际生成长度远小于预留长度）与**外部碎片**（不同长度的连续块之间留下无法利用的空隙）。PagedAttention 借鉴操作系统的虚拟内存分页机制：把 KV Cache 切成固定大小的块（Block），每个块容纳固定数量的 Token；请求维护一张**块表（Block Table）**，把逻辑块号映射到物理块号。物理块可以分散在显存各处，无需连续。图 5-1 展示了块表映射。
 
-![4.png](/assets/images/prefix/4.png)
+![7.png](/assets/images/prefix/7.png)
 
 **图 5-1　vLLM 的块表翻译：逻辑 KV 块到物理 KV 块的映射（来源：PagedAttention 论文 [2] 图 6）**
 
@@ -351,7 +365,7 @@ vLLM 的 **Automatic Prefix Caching（APC，自动前缀缓存）** 把 PagedAtt
 
 图 5-2 给出了这一流程。
 
-![5.png](/assets/images/prefix/5.png)
+![8.png](/assets/images/prefix/8.png)
 
 **图 5-2　Automatic Prefix Caching 的块命中与分配实例（来源：vLLM 官方文档 [4]）**
 
@@ -429,13 +443,13 @@ APC 与并行采样、束搜索（Beam Search）等技术的交互值得留意�
 
 “full+X”算法先取全注意力组的最长命中，再在该长度内从右向左寻找滑窗命中；滑窗只需最后 `window_size − 1` 个 Token 命中即可早停。共享块与引用计数的机制与第 5.4 节一致，图 5-3 给出两个请求共享物理块的实例。
 
-![6.png](/assets/images/prefix/6.png)
+![9.png](/assets/images/prefix/9.png)
 
 **图 5-3　两个请求共享物理 KV 块（来源：PagedAttention 论文 [2] 图 7）**
 
 逐出时所有组共享单一 `FreeKVCacheBlockQueue`，队列分三级：未缓存块在前，中间为降优先级层（FIFO），正常 LRU 块在尾。Mamba 模型沿用 full+X 算法，状态在块边界缓存；默认开启被取代状态降优先级（superseded-state deprioritization）：更深的状态 tip 缓存后，直接前驱（$t-1$）留在正常 LRU 作一轮回滚兜底，$t-2$ 及更早的状态移入中间降优先级层。请求结束后块被释放，图 5-4 给出这一实例。
 
-![7.png](/assets/images/prefix/7.png)
+![10.png](/assets/images/prefix/10.png)
 
 **图 5-4　请求结束后的块释放（来源：vLLM 官方文档 [4]）**
 
@@ -467,11 +481,9 @@ $$
 
 工程上，ReplaySSM 已集成 TensorRT-LLM、vLLM、SGLang 与 FlashInfer，并在 GLM-5.3-Flash、Kimi-K3 上生产运行；$L=16$ 是四个模型的最佳窗口 [5]。
 
-### 5.7 本章小结
+从 PagedAttention 的分页分配，到 APC 的块级内容寻址，再到混合模型下按层分组的缓存管理与以输入代状态的 ReplaySSM，vLLM 的每一步都落在同一件事上：让跨请求的前缀 KV 得以复用。这与第 4 章 SGLang 的路径殊途同归——两者都在第 3 章建立的前缀复用思想之下，只是分别把树与哈希表、可变长前缀段与定长哈希块作为各自的工程抽象，而底层同样落在分页式分配上。看清这一共同内核，具体的 API 形态与随版本演进而变化的开关，便只是同一思想在不同实现中的投影。
 
-本章回顾了 vLLM 的 PagedAttention 分页机制，说明 Automatic Prefix Caching 如何在块级哈希之上实现内容寻址的前缀复用，并讨论了共享、引用计数与逐出策略；随后与 SGLang 的 RadixAttention 作了系统对比，进而考察混合模型下的 Hybrid KV Cache Manager 与以缓存输入替代缓存状态的 ReplaySSM。两款框架在本质上都实现了第 3 章建立的前缀复用思想，差别在于工程抽象的选择：树 vs. 哈希表、可变长索引段 vs. 定长哈希块（底层均为分页式分配）。把握这一共同内核，有助于判断具体 API 与版本差异的适用范围。
-
-## 6 参考文献
+## 参考文献
 
 1. Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Jeff Huang, Chuyue Sun, Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E. Gonzalez, Clark Barrett, Ying Sheng. **SGLang: Efficient Execution of Structured Language Model Programs**. In: Advances in Neural Information Processing Systems, Vol. 37, pp. 62557–62583, 2024.（亦见 arXiv:2312.07104。）
 2. Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E. Gonzalez, Hao Zhang, Ion Stoica. **Efficient Memory Management for Large Language Model Serving with PagedAttention**. In: Proceedings of the 29th ACM Symposium on Operating Systems Principles (SOSP '23), pp. 611–626, 2023. DOI: 10.1145/3600006.3613165.（亦见 arXiv:2309.06180。）
