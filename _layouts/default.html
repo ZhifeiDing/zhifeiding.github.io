@@ -11,6 +11,13 @@
     {% include mathjax_support.html %}
     <article class="content">
     <section class="post">
+<div class="post-content-wrapper">
+  {% include toc.html %}
+  <div class="post-content">
+    {{ toccontent }}
+  </div>
+</div>
+<script src="{{ '/assets/js/toc.js' | relative_url }}"></script>
 
 　　{{ content }}
 　　
@@ -29,13 +36,6 @@
     </span>
     </section>
 
-<div class="post-content-wrapper">
-  {% include toc.html %}
-  <div class="post-content">
-    {{ toccontent }}
-  </div>
-</div>
-<script src="{{ '/assets/js/toc.js' | relative_url }}"></script>
 
     <section class="comment">
     <div id="disqus_thread"></div>
