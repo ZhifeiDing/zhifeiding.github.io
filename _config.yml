@@ -23,4 +23,5 @@ defaults:
       layout: "default"
       author: "Zhifei Ding"
       categories: "programming"
+      toc: true
       tags: "c++"

@@ -56,3 +56,73 @@ embed,object,iframe{display:block;margin:4px auto;}
   h1,h2,h3{font-weight:400;}
   a{color:black;border-bottom:lightgray dotted 1px;}
 }
+.toc-container {
+  position: sticky;
+  top: 2rem;
+  max-height: calc(100vh - 4rem);
+  overflow-y: auto;
+  width: 280px;
+  margin-right: 2rem;
+  padding: 1rem;
+  border-radius: 4px;
+  background: var(--background-color);
+  border: 1px solid var(--border-color);
+}
+
+.post-content-wrapper {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+}
+
+.post-content {
+  flex: 1 1 600px;
+}
+
+.toc ul {
+  list-style: none;
+  padding-left: 1rem;
+}
+
+.toc li {
+  margin: 0.5rem 0;
+}
+
+.toc a {
+  color: var(--link-color);
+  text-decoration: none;
+}
+
+.toc a.active {
+  font-weight: bold;
+  color: var(--accent-color);
+}
+
+/* 移动端适配 */
+@media (max-width: 768px) {
+  .toc-container {
+    position: static;
+    width: 100%;
+    margin-right: 0;
+    max-height: none;
+  }
+}
+
+/* 适配Minima主题的深浅色变量 */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background-color: #1a1a1a;
+    --border-color: #333;
+    --link-color: #61dafb;
+    --accent-color: #ffd700;
+  }
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --background-color: #fff;
+    --border-color: #eee;
+    --link-color: #0066cc;
+    --accent-color: #ff4500;
+  }
+}
