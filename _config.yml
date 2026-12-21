@@ -13,6 +13,8 @@ gems:
 markdown: kramdown
 kramdown:
     italic_angle: 0
+    parse_block_html: true
+    parse_span_html: true
 #redcarpet:
   #extensions: ["no_intra_emphasis", "fenced_code_blocks", "autolink", "strikethrough", "superscript"]
 
