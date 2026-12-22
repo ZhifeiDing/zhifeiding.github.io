@@ -5,19 +5,15 @@
       <div id="main" role="main">
         <header>
         <h1> {{ page.title }} </h1>
-	</header>
+        </header>
 
     {% include navigator.html %}
-    {% include mathjax_support.html %}
+    <aside class="toc-sidebar">
+      {% include toc.html %}
+    </aside>
+
     <article class="content">
     <section class="post">
-<div class="post-content-wrapper">
-  {% include toc.html %}
-  <div class="post-content">
-    {{ toccontent }}
-  </div>
-</div>
-<script src="{{ '/assets/js/toc.js' | relative_url }}"></script>
 
 　　{{ content }}
 　　
