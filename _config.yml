@@ -13,6 +13,7 @@ gems:
 markdown: kramdown
 kramdown:
     italic_angle: 0
+    underine: false
     input: CFM
     auto_ids: true
     toc_levels: 1..3
